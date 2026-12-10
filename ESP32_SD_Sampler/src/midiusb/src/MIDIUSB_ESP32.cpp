@@ -1,3 +1,6 @@
+#include <Arduino.h>
+#include "../../../config.h"
+#if !SAMPLER_USB_HOST
 #include "USB.h"
 #if CONFIG_TINYUSB_MIDI_ENABLED
 
@@ -125,3 +128,4 @@ void MIDIUSB::sendMIDI(midiEventPacket_t event) {
 }
 
 #endif /* CONFIG_TINYUSB_MIDI_ENABLED */
+#endif /* !SAMPLER_USB_HOST */
