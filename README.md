@@ -1,4 +1,6 @@
 # New features introduced
+* **SFZ format support**: Finally the sampler understands SFZ syntax, so you can play downloaded banks, just untar/unzip them before writing on the SD.
+* **USB MIDI host**: The sampler can now be a USB host, so you can connect a USB MIDI keyboard directly
 * **Looping**: Samples can have loop points set, and one of the three loop modes can be engaged: FORWARD, SUSTAIN and PINGPONG.
 * **Effects**: Audio effects are included, but not calibrated yet.
 * **GUI**: Simple menu to have access to the basic features: sample set selection, effects and volume.
@@ -22,17 +24,33 @@ The main difference, comparing to the projects available on the net, is that thi
 * ADSR envelope, per-note configurable
 * Built-in Reverb FX
 * MIDI control currently supports the following messages:
-    * Note On
-    * Note Off
-    * Sustain (CC64)
-    * Pitchbend
-    * Attack time (CC73)
-    * Release time (CC72)
-    * Decay time (CC75)
-    * Sustain level (CC76)
-    * Reverb time (CC87)
-    * Reverb level (CC88)
-    * Reverb send (CC91)
+   * Note On
+   * Note Off
+   * Pitchbend
+   * CC 20 / 21	FX slot 1 / 2 type
+   * CC 22 / 23	FX slot 1 parameters 1 / 2
+   * CC 24 / 25	FX slot 2 parameters 1 / 2
+
+      * FX type values 0–7 select: Thru, Distortion, Touch Wah, Chorus, Flanger, Phaser, Delay, Reverb. Parameter values are 0–127.
+
+   * CC 64	Sustain pedal: 0–63 off, 64–127 on
+   * CC 87 / 88	Legacy aliases for FX1 parameter 2 / 1
+   * CC 120	Immediately stop all sample voices
+   * CC 121	Release sustain and centre pitch bend—doesn’t reset all settings
+   * CC 123	Release all notes, respecting sustain and normal release behavior
+
+* For INI instruments, additional envelope controls are:
+   * CC 72	Release time
+   * CC 73	Attack time
+   * CC 75	Decay time
+   * CC 76	Sustain level
+
+* For SFZ instruments, controls depend on explicit mappings in the patch:
+   * CC 7	Amplitude
+   * CC 10	Pan
+   * CC 72	Release-time modulation
+   * CC 99	Velocity sensitivity
+
 * Human readable SAMPLER.INI controls initial parameters of a sample set globally, per-range and per-note
   
 # YouTube Video
@@ -62,6 +80,9 @@ With a freshly formatted good microSD, all effects set to THRU, it's about 17 st
 # Velocity layers
 There are currently 16 velocity layers (i.e. dynamic variants of each sampled note) which corresponds to the maximum count that I have found (https://freepats.zenvoid.org/Piano/acoustic-grand-piano.html).
 
+# SFZ support
+Basic SFZ support is implemented. To know more: https://sfzformat.com/
+Note that you must firstly unzip/untar/un7z/unrar SFZ archive and write its contents to the folder on an SD card. Archives are ignored.
 
 # SAMPLER.INI and examples
 One should put the sampler.ini file to the same folder where the corresponding WAV files are stored. 
