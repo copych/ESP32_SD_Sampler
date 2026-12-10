@@ -9,6 +9,8 @@
 #include "voice.h"
 #include "sdmmc.h"
 #include "adaptive_polyphony.h"
+#include "sfz_parser.h"
+#include "sfz_selection.h"
 
 
 
@@ -94,16 +96,28 @@ class SamplerEngine {
     void            initKeyboard();
     void            fadeOut(int id);
     void            getSample(float& sampleL, float& sampleR);
-    fname_t         getFolderName(int id)                 { return _folders[id]; }
+    fname_t         getFolderName(int id) {
+      if (id < 0 || id >= int(_folders.size())) return fname_t();
+      const fpath_t& path = _folders[id];
+      return fname_t(path.substring(path.lastIndexOf('/') + 1).c_str());
+    }
     fname_t         getCurrentFolder()                    { return _currentFolder; }
     int             getActiveVoices();
     int             getFolderCount() const { return _sampleSetsCount; }
     int             getFolderId() const { return _currentFolderId; }
     str64_t         getTitle() const { return _title; }
+    bool            isInstrumentReady() const { return _instrumentReady; }
     int             getVoiceLimit() const { return _maxVoices; }
     bool            getSustain() const { return _sustain != 0; }
     bool            needsRefill();
     uint32_t        getUnderruns() const;
+    uint32_t        getReadErrors() const;
+    uint32_t        getCpuPressure() const { return _cpuPressure.load(std::memory_order_relaxed); }
+    void calibrationPrepare(sfz::Document& previous,uint8_t& sustain,int& pitch);
+    void calibrationRestore(const sfz::Document& previous,uint8_t sustain,int pitch);
+    unsigned calibrationKeys(uint8_t* keys);
+    uint8_t beginCalibrationVoiceLimit(uint8_t limit);
+    void restoreCalibrationVoiceLimit(uint8_t previous);
     // Independent output volume; INI AMPLIFY remains sample-set gain.
     void            setMasterVolume(float v) { _masterVolume.store(fminf(1.0f, fmaxf(0.0f, v)), std::memory_order_relaxed); }
     float           getMasterVolume() const { return _masterVolume.load(std::memory_order_relaxed); }
@@ -118,10 +132,12 @@ class SamplerEngine {
     void            updateAdaptivePolyphony();
     void IRAM_ATTR  noteCpuPressure() { _cpuPressure.fetch_add(1, std::memory_order_relaxed); }
     inline void     setVoiceAllocMethod(eVoiceAlloc_t va) { _voiceAllocMethod = va ; }
-    inline void     setCurrentFolder(int folder_id);        // sets current folder to the desired path[folder_id]
+    inline bool     setCurrentFolder(int folder_id);        // false leaves an empty, selectable instrument
     inline void     setNextFolder();                        // sets current folder to the next dir which was found during scanFolders()
     inline void     setPrevFolder();                        // sets current folder to the previous dir which was found during scanFolders()
     inline void     setSustain(bool onoff)                ;
+    void setSustainCc(uint8_t value) { setSustain(value >= 64); _sfzCC64=value; }
+    bool handleSfzCC(uint8_t number,uint8_t value);
     inline void     setPitch(int num)                     ; // -8192 .. 8191
     inline void     setDelaySendLevel(float val)          {_sendDelay = val;}
     inline void     setReverbSendLevel(float val)         {_sendReverb = val;}
@@ -142,6 +158,7 @@ class SamplerEngine {
     void            fillBuffer();
     
   private:
+    int _pitchBend = 0;
     std::atomic<float> _masterVolume{1.0f};
     std::atomic<uint32_t> _cpuPressure{0};
     // Cumulative diagnostic counters; accessed only by ControlTask.
@@ -149,6 +166,27 @@ class SamplerEngine {
     SDMMC_FAT32*    _Card;
     inline int      assignVoice(byte midi_note, byte midi_velocity);    // returns id of a slot to use for a new note
     void            parseIni();                  // loads config from current folder, determining how wav files spread over the notes/velocities
+    void            scanInstruments(const fpath_t& directory, unsigned depth);
+    bool            resolveEntry(const fpath_t& path, entry_t& entry);
+    bool            loadSfz(const fpath_t& path);
+    void            noteOnSfz(uint8_t note, uint8_t velocity);
+    void            startSfzVoice(unsigned slot, const sample_t&, uint8_t note, uint8_t velocity,uint16_t candidate=UINT16_MAX);
+    uint32_t        trimSfzNoteVoices(uint8_t note,unsigned incoming);
+    void            clearSfzParameters();
+    void            prepareLoopCaches();
+    bool            _sfzInstrument = false;
+    bool            _instrumentReady = false; // control-task status, never read by renderer
+    sfz::Parameters* _sfzParameters = nullptr; // ControlTask only, exact-sized allocation
+    uint16_t        _sfzParameterCount = 0;
+    sfz::Candidate<sample_t>* _sfzCandidates = nullptr; // PSRAM, read only on Core1
+    uint16_t _sfzCandidateCount = 0, _sfzKeyOffsets[129]{};
+    uint16_t _sfzVoiceOffBy[MAX_POLYPHONY]{};
+    bool _sfzVoiceNormalOff[MAX_POLYPHONY]{};
+    uint8_t _sfzCC64 = 0;
+    sfz::Document _sfzControls;
+    uint16_t _sfzVoiceParams[MAX_POLYPHONY]{}; // Core1 only
+    uint16_t _sfzVoiceCandidate[MAX_POLYPHONY]{},_sfzVoiceGroup[MAX_POLYPHONY]{};
+    uint32_t _sfzRandom = 0x9e3779b9u, _sfzLayerOverflows = 0, _sfzMaxSelectUs = 0;
     bool            parseFilenameTemplate(str256_t& line);
     void            processNameParser(entry_t* entry);
     eSection_t      parseSection( str256_t& val );
@@ -204,7 +242,7 @@ class SamplerEngine {
     str64_t         _title                = "";
     Voice WORD_ALIGNED_ATTR          Voices[MAX_POLYPHONY]  ;
     variants_t      _veloVars              ;
-    std::vector<fname_t>          _folders ;
+    std::vector<fpath_t>          _folders ; // preset locations, never used for audio refill
     std::vector<template_item_t>  _template;
     std::vector<ini_range_t>      _ranges  ;
 };

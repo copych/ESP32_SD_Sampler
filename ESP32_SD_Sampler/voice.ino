@@ -22,18 +22,34 @@ bool Voice::init(SDMMC_FAT32* card, uint32_t* sustain, uint32_t* normalized) {
     return true;
 }
 
+bool Voice::prepareLoopCache(uint32_t frames) {
+    pauseAudio();
+    frames=min(frames,VOICE_BUFFER_FRAMES);
+    _cacheCount=_cacheCapacity=0;
+    if(frames!=_cacheAllocated) {
+        heap_caps_free(_loopCache);_loopCache=nullptr;_cacheAllocated=0;
+        if(frames) {
+            _loopCache=static_cast<PcmFrame*>(heap_caps_malloc(frames*sizeof(PcmFrame),MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+            if(_loopCache) _cacheAllocated=frames;
+        }
+    }
+    resumeAudio();
+    return !frames || _loopCache;
+}
+
 void Voice::pauseAudio() {
     _enabled.store(false); // seq_cst handshake with getSample()
     while (_rendering.load()) taskYIELD();
 }
 
-void Voice::start(const sample_source_t& source, const sample_t& sample, uint8_t note, uint8_t velocity) {
+void Voice::start(const sample_source_t& source, const sample_t& sample, uint8_t note, uint8_t velocity,
+                  uint32_t firstFrame, float velocityGain, bool oneShot,float leftGain,float rightGain,uint32_t lastFrame) {
     pauseAudio();
     _active.store(false);
     for (auto& slot : _slots) slot.ready.store(false);
     _sampleFile = sample;
     _sampleSource = &source;
-    _midiNote = note; _midiVelo = velocity;
+    _midiNote = note; _midiVelo = velocity; _oneShot = oneShot;
     _readSlot = _writeSlot = 0; _position = 0;
     _producedFinal = _hasPlayed = false; _pressed = true;
     _dying.store(false); _playedFrames.store(0); _framesRemaining.store(0);
@@ -44,8 +60,9 @@ void Voice::start(const sample_source_t& source, const sample_t& sample, uint8_t
     _debugResumePending = false; _debugPauseSamples = 0;
 #endif
     const uint32_t frameBytes = source.channels * (source.bit_depth / 8);
-    const uint32_t frames = frameBytes ? source.data_size / frameBytes : 0;
-    if (!frames || source.sectors.empty() || !isfinite(sample.speed) || sample.speed <= 0 ||
+    uint32_t frames = frameBytes ? source.data_size / frameBytes : 0;
+    if(lastFrame!=UINT32_MAX && lastFrame<frames) frames=lastFrame+1;
+    if (!frames || firstFrame >= frames || source.sectors.empty() || !isfinite(sample.speed) || sample.speed <= 0 ||
         (source.channels != 1 && source.channels != 2) ||
         (source.bit_depth != 8 && source.bit_depth != 16 && source.bit_depth != 24 && source.bit_depth != 32) ||
         source.data_size % frameBytes || uint64_t(source.byte_offset) + source.data_size > source.size) {
@@ -55,36 +72,29 @@ void Voice::start(const sample_source_t& source, const sample_t& sample, uint8_t
         sample.loop_first_smp >= sample.loop_last_smp || sample.loop_last_smp > frames)
         _sampleFile.loop_mode = LOOP_NONE;
     _producer.reset(frames, static_cast<eLoopType_t>(_sampleFile.loop_mode),
-                    uint32_t(sample.loop_first_smp), uint32_t(sample.loop_last_smp));
+                    uint32_t(sample.loop_first_smp), uint32_t(sample.loop_last_smp), firstFrame);
     _cacheFirst = sample.loop_first_smp;
     _cacheCount = _cacheCapacity = 0;
     if (_sampleFile.loop_mode != LOOP_NONE) {
         const uint32_t wanted = min(VOICE_BUFFER_FRAMES, sample.loop_last_smp - sample.loop_first_smp);
-        // One output-buffer worth of loop prefix; short loops fit completely.
-        // Cache is optional and read on Core1 only, so PSRAM is suitable.
-        if (_cacheAllocated < wanted) {
-            heap_caps_free(_loopCache); _loopCache = nullptr; _cacheAllocated = 0;
-            _loopCache = static_cast<PcmFrame*>(heap_caps_malloc(
-                wanted * sizeof(PcmFrame), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-            if (!_loopCache) _loopCache = static_cast<PcmFrame*>(heap_caps_malloc(
-                wanted * sizeof(PcmFrame), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-            if (_loopCache) _cacheAllocated = wanted;
-        }
-        if (_loopCache) _cacheCapacity = wanted;
-        else ESP_LOGW("VOICE", "Loop prefix cache unavailable; streaming without cache");
+        // Optional prefix storage is prepared while loading a preset. Note On
+        // never allocates, frees or falls back to scarce internal SRAM.
+        if (_loopCache) _cacheCapacity=min(wanted,_cacheAllocated);
     }
     _speed = fminf(MAX_PLAYBACK_SPEED, fmaxf(0.001f, sample.speed * _speedModifier));
-    _amp = sample.amp * 0.000033f; // preserve the existing sampler gain
+    _amp = sample.amp * velocityGain * 0.000033f; // preserve the existing sampler gain
     if (*_normalized) _amp *= float(velocity) / 127.0f;
+    _gainL=_amp*leftGain; _gainR=_amp*rightGain;
     _killScoreCoef = 1.0f / (float(frames) * float(velocity ? velocity : 1));
     AmpEnv.retrigger(Adsr::END_NOW);
     _active.store(true);
     resumeAudio();
 }
 
-void Voice::end(Adsr::eEnd_t type) {
+void Voice::end(Adsr::eEnd_t type, bool forcedRelease) {
     if (!isActive()) return;
-    if (type == Adsr::END_REGULAR && (_pressed || *_sustain)) return;
+    if (type == Adsr::END_REGULAR && !forcedRelease && (_oneShot || _pressed || *_sustain)) return;
+    if (forcedRelease) _pressed=false;
     if (type == Adsr::END_REGULAR) _producer.cursor.release();
     pauseAudio();
 #if DEBUG_AUDIO_DIAGNOSTICS
@@ -103,7 +113,7 @@ void Voice::end(Adsr::eEnd_t type) {
     }
 #endif
     if (type == Adsr::END_NOW) _active.store(false);
-    else if (type != Adsr::END_REGULAR) _dying.store(true);
+    else if (type != Adsr::END_REGULAR || forcedRelease) _dying.store(true);
     resumeAudio();
 }
 
@@ -246,9 +256,9 @@ void IRAM_ATTR Voice::getSample(float& left, float& right) {
     const uint32_t index = uint32_t(_position);
     const float fraction = _position - index;
     const PcmFrame a = slot.pcm[index], b = slot.pcm[index + 1];
-    const float gain = AmpEnv.process() * _amp;
-    left = (float(a.l) + float(int(b.l) - a.l) * fraction) * gain;
-    right = (float(a.r) + float(int(b.r) - a.r) * fraction) * gain;
+    const float envelope = AmpEnv.process();
+    left = (float(a.l) + float(int(b.l) - a.l) * fraction) * (envelope*_gainL);
+    right = (float(a.r) + float(int(b.r) - a.r) * fraction) * (envelope*_gainR);
 #if DEBUG_AUDIO_DIAGNOSTICS
     if (_debugResumePending) {
         const uint32_t jump = audio_debug::level(left - _pauseHoldL, right - _pauseHoldR);
@@ -306,4 +316,8 @@ void Voice::setPitch(float modifier) {
 void Voice::setAttackTime(float v) { pauseAudio(); AmpEnv.setAttackTime(v); resumeAudio(); }
 void Voice::setDecayTime(float v) { pauseAudio(); AmpEnv.setDecayTime(v); resumeAudio(); }
 void Voice::setReleaseTime(float v) { pauseAudio(); AmpEnv.setReleaseTime(v); resumeAudio(); }
+void Voice::setReleaseDuration(float v) { pauseAudio(); AmpEnv.setReleaseDuration(v); resumeAudio(); }
+void Voice::setStereoGain(float left,float right) {
+    pauseAudio(); _gainL=_amp*left; _gainR=_amp*right; resumeAudio();
+}
 void Voice::setSustainLevel(float v) { pauseAudio(); AmpEnv.setSustainLevel(v); resumeAudio(); }

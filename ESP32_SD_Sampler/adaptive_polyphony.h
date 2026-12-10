@@ -59,6 +59,11 @@ public:
 
     uint8_t limit() const { return _limit; }
     uint8_t cap() const { return _cap; }
+    // Muted calibration is a separate workload. Resume normal admission with
+    // fresh diagnostic baselines, preserving its configured cap/current limit.
+    void resumeCounters(uint32_t misses,uint32_t cpuPressure,uint32_t nowMs) {
+        _lastMisses=misses;_lastCpuPressure=cpuPressure;_lastCheck=nowMs;
+    }
 
 private:
     uint8_t _cap = 1, _limit = 1;

@@ -21,9 +21,9 @@ inline bool resolveLoop(uint32_t frames, int64_t metadataStart, int64_t metadata
 // is requested, so release at an exact R boundary can still choose the tail.
 class PcmCursor {
 public:
-    void reset(uint32_t frames, eLoopType_t mode, uint32_t first, uint32_t end) {
+    void reset(uint32_t frames, eLoopType_t mode, uint32_t first, uint32_t end, uint32_t start = 0) {
         _frames = frames; _mode = mode; _first = first; _end = end;
-        _position = 0; _reverse = false; _released = false; _exited = false;
+        _position = start; _reverse = false; _released = false; _exited = false;
         if (first >= end || end > frames) _mode = LOOP_NONE;
     }
     void release() { _released = true; }
@@ -56,8 +56,8 @@ private:
 class PcmProducer {
 public:
     PcmCursor cursor;
-    void reset(uint32_t frames, eLoopType_t mode, uint32_t first, uint32_t end) {
-        cursor.reset(frames, mode, first, end);
+    void reset(uint32_t frames, eLoopType_t mode, uint32_t first, uint32_t end, uint32_t start = 0) {
+        cursor.reset(frames, mode, first, end, start);
         _carryValid = false; _finished = false; _error = false;
     }
     template<class ReadFrame>

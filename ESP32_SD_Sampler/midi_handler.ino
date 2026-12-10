@@ -59,6 +59,7 @@ inline float midiToExpTime(uint8_t midiCC) { // converts 0-127 range to 0.0 - 1e
 }
 
 inline void handleNoteOn(uint8_t inChannel, uint8_t inNote, uint8_t inVelocity) {    
+  if(patchLevelBusy()) return;
   /*
   #ifdef RGB_LED
     leds[0].setHue(random(255));
@@ -70,6 +71,7 @@ inline void handleNoteOn(uint8_t inChannel, uint8_t inNote, uint8_t inVelocity) 
 }
 
 inline void handleNoteOff(uint8_t inChannel, uint8_t inNote, uint8_t inVelocity) {  
+  if(patchLevelBusy()) return;
   /*
   #ifdef RGB_LED
     FastLED.setBrightness(1);
@@ -81,7 +83,11 @@ inline void handleNoteOff(uint8_t inChannel, uint8_t inNote, uint8_t inVelocity)
 
 
 void handleCC(uint8_t inChannel, uint8_t cc_number, uint8_t cc_value) {
-  bool onoff = 0;
+  if(patchLevelBusy()) {
+    if(cc_number==CC_SOUND_OFF || cc_number==CC_NOTES_OFF) patchLevelCancel(true);
+    return;
+  }
+  if(Sampler.handleSfzCC(cc_number,cc_value)) return;
   float scaled;
   switch (cc_number) { // global parameters yet set via ANY channel CCs
     case CC_FX1_TYPE:
@@ -95,8 +101,7 @@ void handleCC(uint8_t inChannel, uint8_t cc_number, uint8_t cc_value) {
     case CC_FX2_PARAM1: Effects.setParam(1, 0, cc_value); break;
     case CC_FX2_PARAM2: Effects.setParam(1, 1, cc_value); break;
     case CC_SUSTAIN:
-      onoff = cc_value >> 6;
-      Sampler.setSustain(onoff);
+      Sampler.setSustainCc(cc_value);
       break;
 /*
     case CC_RESO:
@@ -189,6 +194,7 @@ void handleProgramChange(uint8_t inChannel, uint8_t number) {
 }
 
 inline void handlePitchBend(uint8_t inChannel, int number) {
+  if(patchLevelBusy()) return;
   Sampler.setPitch(number); 
 }
 

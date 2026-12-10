@@ -56,6 +56,9 @@ enum eEnd_t { END_REGULAR, END_SEMI_FAST, END_FAST, END_NOW };
     void setAttackTime(float timeInS, float shape = 0.0f);
     void setDecayTime(float timeInS);
     void setReleaseTime(float timeInS);
+    // SFZ seconds to silence, distinct from the legacy INI time constant.
+    // Configure only with rendering paused; coefficients are prepared here.
+    void setReleaseDuration(float timeInS);
     void setFastReleaseTime(float timeInS);
     void setSemiFastReleaseTime(float timeInS);
 
@@ -95,6 +98,7 @@ enum eEnd_t { END_REGULAR, END_SEMI_FAST, END_FAST, END_NOW };
     float   attackTime_{-1.0f};
     float   decayTime_{-1.0f};
     float   releaseTime_{-1.0f};
+    float   releaseDuration_{-1.0f};
     float   fastReleaseTime_{-1.0f};
     float   semiFastReleaseTime_{-1.0f};
     float   attackD0_{0.f};

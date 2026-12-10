@@ -1,4 +1,9 @@
 
+#if defined(CONFIG_IDF_TARGET_ESP32P4) || (SAMPLER_GUI && GUI_ENC_BUTTON == BUTTON1_GPIO)
+// P4 BOOT is reserved. Other targets also avoid polling a GUI-owned key twice.
+void initButtons() {}
+void processButtons() {}
+#else
 #define MUXED_BUTTONS 0
 #define GPIO_BUTTONS 1
 #define TOTAL_BUTTONS 1
@@ -200,6 +205,7 @@ void encoderMove (int8_t rotation) {
  
 }
 #endif
+#endif // shared GUI key / legacy buttons
 
  
   

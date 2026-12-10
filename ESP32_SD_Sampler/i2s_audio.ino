@@ -144,6 +144,13 @@ static void mixer() { // sum buffers
   const float attenuator = 0.1f;
   const float masterTarget = Sampler.getMasterVolume();
   static float masterGain = 1.0f;
+  if (!PatchAudio.renders()) {
+    for (int i=0;i<DMA_BUF_LEN;++i) {
+      mix_buf_l[i]=mix_buf_r[i]=0.0f;
+      PatchAudio.nextGate();
+    }
+    return;
+  }
 #if DEBUG_AUDIO_DIAGNOSTICS
   uint32_t clipped = 0, nonfinite = 0;
   float peak = 0, jump = 0;
@@ -173,12 +180,18 @@ static void mixer() { // sum buffers
 */
 
 
-      mix_buf_l[i] = sampler_out_l;
-      mix_buf_r[i] = sampler_out_r;
+      if (PatchAudio.mode==patch_level::Measure) PatchAudio.observe(sampler_out_l,sampler_out_r);
+      const float trim=PatchAudio.nextTrim();
+      mix_buf_l[i] = sampler_out_l*trim;
+      mix_buf_r[i] = sampler_out_r*trim;
     }
 
   // RDX effects operate on a complete audio block. Their long state buffers
   // are in PSRAM, so this does not compete with the SD streaming buffers.
+  if (PatchAudio.mode==patch_level::Measure) {
+    for (int i=0;i<DMA_BUF_LEN;++i) mix_buf_l[i]=mix_buf_r[i]=0.0f;
+    return;
+  }
   Effects.process(mix_buf_l, mix_buf_r, DMA_BUF_LEN);
 
   for (int i=0; i < DMA_BUF_LEN; i++) {
@@ -186,8 +199,9 @@ static void mixer() { // sum buffers
       sampler_out_r = mix_buf_r[i];
       // Smooth GUI volume over a few milliseconds, including effect tails.
       masterGain += 0.005f * (masterTarget - masterGain);
-      sampler_out_l *= masterGain;
-      sampler_out_r *= masterGain;
+      const float outputGain=masterGain*PatchAudio.nextGate();
+      sampler_out_l *= outputGain;
+      sampler_out_r *= outputGain;
       mono_mix = 0.5f * (sampler_out_l + sampler_out_r);
       
   //    Comp.Process( mono_mix * 0.25f);  // calc compressor gain, may be side-chain driven 
@@ -252,6 +266,7 @@ static void mixer() { // sum buffers
 }
 
 static void  sampler_generate_buf() {
+  if (!PatchAudio.renders()) return;
   for (int i=0; i < DMA_BUF_LEN; i++){
     Sampler.getSample(sampler_l[i], sampler_r[i]) ;
   }

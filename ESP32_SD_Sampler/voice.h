@@ -33,6 +33,7 @@ struct sample_t {
     float speed = 0, amp = 1;
     uint32_t loop_first_smp = 0, loop_last_smp = 0;
     int8_t loop_mode = LOOP_NONE;
+    uint16_t params = UINT16_MAX; // SFZ control-side parameters; fits existing padding
 };
 
 static_assert(sizeof(sample_t) <= 24,
@@ -42,8 +43,14 @@ class Voice {
 public:
     bool init(SDMMC_FAT32*, uint32_t* sustain, uint32_t* normalized);
     bool allocateBuffers();
-    void start(const sample_source_t&, const sample_t&, uint8_t note, uint8_t velocity);
-    void end(Adsr::eEnd_t);
+    bool prepareLoopCache(uint32_t frames); // load-time only, optional PSRAM; never borrows audio SRAM
+    uint32_t loopCacheBytes() const { return _cacheAllocated*sizeof(PcmFrame); }
+    void start(const sample_source_t&, const sample_t&, uint8_t note, uint8_t velocity,
+               uint32_t firstFrame = 0, float velocityGain = 1.0f, bool oneShot = false,
+               float leftGain = 1.0f,float rightGain = 1.0f,uint32_t lastFrame = UINT32_MAX);
+    void setStereoGain(float left,float right);
+    bool ignoresNoteOff() const { return _oneShot; } // ControlTask only
+    void end(Adsr::eEnd_t, bool forcedRelease = false);
     void feed();
     void getSample(float& left, float& right);
     uint32_t hunger();
@@ -52,12 +59,15 @@ public:
     int getChannels() const { return _sampleSource ? _sampleSource->channels : 0; }
     bool isActive() const { return _active.load(); }
     bool isDying() const { return _dying.load(); }
+    bool isPressed() const { return _pressed != 0; } // ControlTask only
+    uint32_t getPlayedFrames() const { return _playedFrames.load(std::memory_order_relaxed); }
     uint8_t getMidiNote() const { return _midiNote; }
     uint8_t getMidiVelo() const { return _midiVelo; }
     float getKillScore() const;
     void setAttackTime(float value);
     void setDecayTime(float value);
     void setReleaseTime(float value);
+    void setReleaseDuration(float value);
     void setSustainLevel(float value);
     uint32_t underruns() const { return _underruns.load(); }
     uint32_t maxFeedMicros() const { return _maxFeedMicros; }
@@ -88,8 +98,10 @@ private:
     uint32_t _cacheCount = 0, _cacheCapacity = 0, _cacheFirst = 0, _cacheAllocated = 0;
     unsigned _writeSlot = 0, _readSlot = 0;
     bool _producedFinal = false, _pressed = false, _hasPlayed = false;
+    bool _oneShot = false;
     uint8_t _midiNote = 255, _midiVelo = 0;
     float _position = 0, _speed = 1, _speedModifier = 1, _amp = 0, _killScoreCoef = 0;
+    float _gainL=0.0f,_gainR=0.0f; // precomputed Core1, consumed in internal SRAM
     float _lastL = 0, _lastR = 0;
     // Audio-core-owned fallback while Core1 briefly updates voice state. Using
     // the last frame avoids inserting a zero sample into an otherwise

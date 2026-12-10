@@ -1,49 +1,81 @@
 // SH1106 wiring/init and font follow copych/RDX-Reface-DX-emu (see GUI.md).
 // This module runs in ControlTask on Core1 only. No new task or SD access.
 #if SAMPLER_GUI
+#if GUI_OLED_SPI
+#include <SPI.h>
+#else
 #include <Wire.h>
-#include "gui/gui_core.h"
-
-#if defined(CONFIG_IDF_TARGET_ESP32P4)
-#error "Configure a conflict-free P4 GUI pinout before enabling SAMPLER_GUI"
 #endif
+#include "gui/gui_core.h"
 
 namespace {
 sampler_gui::Screen guiScreen;
 sampler_gui::Encoder guiEncoder;
 sampler_gui::Button guiButtons[5];
-const uint8_t guiButtonPins[] = {GUI_ENC_BUTTON, GUI_PREV_BUTTON, GUI_NEXT_BUTTON,
+const int8_t guiButtonPins[] = {GUI_ENC_BUTTON, GUI_PREV_BUTTON, GUI_NEXT_BUTTON,
                                 GUI_BACK_BUTTON, GUI_PANIC_BUTTON};
 bool guiOnline = false, guiDirty = true;
 bool guiVisible = false, guiFrameReady = false;
 int guiSelected = 0, guiObservedFolder = -1;
-enum GuiPage : uint8_t { GUI_HOME, GUI_MENU, GUI_SETS, GUI_VOLUME, GUI_FX_MENU, GUI_FX_SLOT, GUI_FX_EDIT };
+enum GuiPage : uint8_t { GUI_HOME, GUI_MENU, GUI_SETS, GUI_VOLUME, GUI_FX_MENU, GUI_FX_SLOT, GUI_FX_EDIT,
+                        GUI_PATCH_LEVEL,GUI_CAL_CONFIRM,GUI_CAL_RUN };
 GuiPage guiPage = GUI_HOME;
 uint8_t guiFxSlot = 0, guiFxField = 0;
 uint32_t guiLastPoll = 0, guiLastTransfer = 0, guiLastDraw = 0;
 uint32_t guiMaxTransferUs = 0;
 uint32_t guiLastRecovery = 0, guiErrors = 0, guiRecoveries = 0;
 uint32_t guiEncoderSteps = 0, guiButtonEvents = 0;
+#if !GUI_OLED_SPI
 uint8_t guiLastWireError = 0;
+#endif
 
 uint8_t guiEncoderPins() {
     return (digitalRead(GUI_ENC_A) == LOW) | ((digitalRead(GUI_ENC_B) == LOW) << 1);
 }
 
 bool guiSend(uint8_t kind, const uint8_t* bytes, size_t count) {
+#if GUI_OLED_SPI
+    // Write-only panel: success means submitted to the bus, not acknowledged.
+    // Arduino's SPI HAL reads whole words, including a partial final word.
+    // Pad and align short commands so it never reads beyond the source array.
+    alignas(4) uint8_t payload[24]{};
+    if (count > sizeof(payload)) { ++guiErrors; return false; }
+    memcpy(payload, bytes, count);
+    SPI.beginTransaction(SPISettings(GUI_SPI_HZ, MSBFIRST, SPI_MODE0));
+    digitalWrite(GUI_SPI_DC, kind == 0x40 ? HIGH : LOW);
+    digitalWrite(GUI_SPI_CS, LOW);
+    SPI.writeBytes(payload, count);
+    digitalWrite(GUI_SPI_CS, HIGH);
+    SPI.endTransaction();
+    return true;
+#else
     Wire.beginTransmission(GUI_OLED_ADDRESS);
     Wire.write(kind);
     Wire.write(bytes, count);
     guiLastWireError = Wire.endTransmission();
     if (guiLastWireError) ++guiErrors;
     return guiLastWireError == 0;
+#endif
 }
 
 bool guiInitDisplay() {
+#if GUI_OLED_SPI
+    pinMode(GUI_SPI_CS, OUTPUT); digitalWrite(GUI_SPI_CS, HIGH);
+    pinMode(GUI_SPI_DC, OUTPUT); digitalWrite(GUI_SPI_DC, LOW);
+    pinMode(GUI_SPI_RESET, OUTPUT); digitalWrite(GUI_SPI_RESET, LOW);
+    if (!SPI.begin(GUI_SPI_SCK, -1, GUI_SPI_MOSI, -1)) {
+        ++guiErrors;
+        return false;
+    }
+    // Startup or silence-only recovery, never a playback-time reset.
+    digitalWrite(GUI_SPI_RESET, LOW); delay(1);
+    digitalWrite(GUI_SPI_RESET, HIGH); delay(10);
+#else
     if (!Wire.begin(GUI_SDA, GUI_SCL, 400000)) return false;
     // This is a driver/scheduler timeout, not the expected wire duration.
     // 1 ms proved too short on the actual S3 and left a partially drawn screen.
     Wire.setTimeOut(10);
+#endif
     const uint8_t init[] = {0xae, 0xd5, 0x80, 0xa8, 63, 0xd3, 0, 0x40,
         0xad, 0x8b, 0xa1, 0xc8, 0xda, 0x12, 0x81, 0x7f, 0xd9, 0x22,
         0xdb, 0x40, 0xa4, 0xa6};
@@ -62,8 +94,11 @@ void guiSelectSet(int direction) {
 }
 
 void guiPanic() {
-    Sampler.setSustain(false);
-    Sampler.allNotesOff(true);
+    if(patchLevelBusy()) patchLevelCancel(true);
+    else {
+        Sampler.setSustain(false);
+        Sampler.allNotesOff(true);
+    }
     guiPage = GUI_HOME;
     guiDirty = true;
 }
@@ -91,9 +126,12 @@ void guiBack() {
         case GUI_MENU: guiPage = GUI_HOME; break;
         case GUI_SETS: guiPage = GUI_MENU; guiSelected = 0; break;
         case GUI_VOLUME: guiPage = GUI_MENU; guiSelected = 1; break;
-        case GUI_FX_MENU: guiPage = GUI_MENU; guiSelected = 2; break;
+        case GUI_FX_MENU: guiPage = GUI_MENU; guiSelected = 3; break;
         case GUI_FX_SLOT: guiPage = GUI_FX_MENU; guiSelected = guiFxSlot; break;
         case GUI_FX_EDIT: guiPage = GUI_FX_SLOT; break;
+        case GUI_PATCH_LEVEL: guiPage=GUI_MENU;guiSelected=2;break;
+        case GUI_CAL_CONFIRM: guiPage=GUI_PATCH_LEVEL;break;
+        case GUI_CAL_RUN: patchLevelCancel();guiPage=GUI_PATCH_LEVEL;break;
         default: break;
     }
     guiDirty = true;
@@ -105,14 +143,22 @@ void guiEnter() {
         case GUI_MENU:
             if (guiSelected == 0) { guiPage = GUI_SETS; guiSelected = Sampler.getFolderId(); }
             else if (guiSelected == 1) guiPage = GUI_VOLUME;
-            else if (guiSelected == 2) { guiPage = GUI_FX_MENU; guiSelected = 0; }
+            else if (guiSelected == 2) guiPage=GUI_PATCH_LEVEL;
+            else if (guiSelected == 3) { guiPage = GUI_FX_MENU; guiSelected = 0; }
             else guiPanic();
             break;
         case GUI_SETS:
-            if (guiSelected != Sampler.getFolderId()) Sampler.setCurrentFolder(guiSelected);
+            if (guiSelected != Sampler.getFolderId() || !Sampler.isInstrumentReady()) {
+                const bool loaded = Sampler.setCurrentFolder(guiSelected);
+                guiObservedFolder = Sampler.getFolderId();
+                if (!loaded) { guiDirty = true; break; } // stay in browser, permit retry/navigation
+            }
             guiObservedFolder = Sampler.getFolderId(); guiPage = GUI_HOME;
             break;
         case GUI_VOLUME: guiBack(); break;
+        case GUI_PATCH_LEVEL: if(!patchLevelBusy() && Sampler.isInstrumentReady()) guiPage=GUI_CAL_CONFIRM;break;
+        case GUI_CAL_CONFIRM: if(patchLevelStart()) guiPage=GUI_CAL_RUN;else guiPage=GUI_PATCH_LEVEL;break;
+        case GUI_CAL_RUN: if(!patchLevelBusy()) guiPage=GUI_PATCH_LEVEL;break;
         case GUI_FX_MENU: guiFxSlot = guiSelected; guiPage = GUI_FX_SLOT; guiSelected = 0; break;
         case GUI_FX_SLOT: guiFxField = guiSelected; guiPage = GUI_FX_EDIT; break;
         case GUI_FX_EDIT: guiBack(); break;
@@ -123,9 +169,11 @@ void guiEnter() {
 void guiRotate(int direction) {
     switch (guiPage) {
         case GUI_HOME: break;
-        case GUI_MENU: guiSelected = (guiSelected + direction + 4) % 4; break;
+        case GUI_MENU: guiSelected = (guiSelected + direction + 5) % 5; break;
         case GUI_SETS: guiSelectSet(direction); return;
         case GUI_VOLUME: Sampler.setMasterVolume(Sampler.getMasterVolume() + direction * .02f); break;
+        case GUI_PATCH_LEVEL: patchLevelAdjust(direction);break;
+        case GUI_CAL_CONFIRM: case GUI_CAL_RUN: break;
         case GUI_FX_MENU: guiSelected = (guiSelected + direction + 2) % 2; break;
         case GUI_FX_SLOT: guiSelected = (guiSelected + direction + 3) % 3; break;
         case GUI_FX_EDIT:
@@ -148,6 +196,9 @@ void guiClick(unsigned button, sampler_gui::Button::Event event) {
     if (button == 4) {
         guiPanic(); return;
     }
+#if GUI_BACK_HOLD_PANIC
+    if (button == 3 && event == sampler_gui::Button::HOLD) { guiPanic(); return; }
+#endif
     if (button == 0 && event == sampler_gui::Button::HOLD) { guiBack(); return; }
     if (event != sampler_gui::Button::CLICK) return;
     if (button == 1) { guiRotate(-1); return; }
@@ -160,13 +211,19 @@ void guiDraw() {
     static int lastVoices = -1, lastVolume = -1, lastLimit = -1;
     static bool lastSustain = false;
     static uint32_t lastUnderruns = UINT32_MAX;
+    static uint32_t lastLevelRevision=UINT32_MAX;
+    static unsigned lastProgress=UINT32_MAX;
+    const uint32_t levelRevision=patchLevelRevision();
+    const unsigned progress=patchLevelProgress();
     const int voices = Sampler.getActiveVoices();
     const int volume = int(Sampler.getMasterVolume() * 100 + 0.5f);
     const int limit = Sampler.getVoiceLimit();
     const bool sustain = Sampler.getSustain();
     const uint32_t underruns = Sampler.getUnderruns();
     if (!guiDirty && voices == lastVoices && volume == lastVolume && limit == lastLimit &&
-        sustain == lastSustain && underruns == lastUnderruns) return;
+        sustain == lastSustain && underruns == lastUnderruns &&
+        levelRevision==lastLevelRevision && progress==lastProgress) return;
+    lastLevelRevision=levelRevision;lastProgress=progress;
     lastVoices = voices; lastVolume = volume; lastLimit = limit;
     lastSustain = sustain; lastUnderruns = underruns;
     guiDirty = false;
@@ -182,22 +239,44 @@ void guiDraw() {
     if (guiPage == GUI_HOME) {
         guiScreen.text(2, !title.empty() ? title.c_str() : folderName.c_str());
         guiScreen.text(3, folderName.c_str());
-        guiScreen.text(5, "Click: menu");
+        const int steps=patchLevelSteps();
+        snprintf(line,sizeof(line),"Gain %s%d.%d dB",steps<0?"-":"+",abs(steps)/2,(abs(steps)%2)*5);
+        guiScreen.text(4,line);
+        guiScreen.text(5, Sampler.isInstrumentReady() ? "Click: menu" : "Load failed: use menu");
+        guiScreen.text(6,patchLevelStatus());
         guiScreen.text(7, "Hold: back / PANIC", true);
     } else if (guiPage == GUI_MENU) {
         guiScreen.text(2, "MAIN MENU");
-        const char* const items[] = {"Sample set", "Master volume", "Effects", "Panic: all notes off"};
-        for (int i=0; i<4; ++i) guiScreen.text(3+i, items[i], i == guiSelected);
+        const char* const items[] = {"Sample set", "Master volume", "Patch level", "Effects", "Panic: all notes off"};
+        for (int i=0; i<5; ++i) guiScreen.text(3+i, items[i], i == guiSelected);
     } else if (guiPage == GUI_SETS) {
         snprintf(line, sizeof(line), "SETS %d/%d", folder + 1, Sampler.getFolderCount());
         guiScreen.text(2, line);
         guiScreen.text(4, folderName.c_str(), true);
-        guiScreen.text(5, folder == Sampler.getFolderId() ? "Current set" : "Click: load set");
+        guiScreen.text(5, folder == Sampler.getFolderId() ?
+            (Sampler.isInstrumentReady() ? "Current set" : "Failed: click retry") : "Click: load set");
         guiScreen.text(7, "Hold: back", true);
     } else if (guiPage == GUI_VOLUME) {
         guiScreen.text(2, "MASTER VOLUME");
         snprintf(line, sizeof(line), "%3d %%", volume); guiScreen.text(4, line, true);
         guiScreen.text(7, "Turn: adjust Hold:back", true);
+    } else if(guiPage==GUI_PATCH_LEVEL) {
+        guiScreen.text(1,"PATCH LEVEL");guiScreen.text(2,folderName.c_str());
+        const int steps=patchLevelSteps();
+        snprintf(line,sizeof(line),"%s%d.%d dB",steps<0?"-":"+",abs(steps)/2,(abs(steps)%2)*5);
+        guiScreen.text(3,line,true);guiScreen.text(4,patchLevelStatus());
+        guiScreen.text(5,"Turn:0.5dB auto save");guiScreen.text(6,"Click: auto normalize");
+        guiScreen.text(7,"Back: return",true);
+    } else if(guiPage==GUI_CAL_CONFIRM) {
+        guiScreen.text(1,"AUTO NORMALIZE?");guiScreen.text(2,"Output will be muted");
+        snprintf(line,sizeof(line),"%u notes x 3 chords",patchLevelNoteCount());guiScreen.text(3,line);
+        guiScreen.text(4,"Velo127 CC7=100 ~12s");guiScreen.text(5,"Dry target: -6 dBFS");
+        guiScreen.text(6,"Click:start Back:exit",true);
+    } else if(guiPage==GUI_CAL_RUN) {
+        guiScreen.text(1,patchLevelBusy()?"NORMALIZING / MUTED":"NORMALIZE RESULT");
+        guiScreen.text(2,folderName.c_str());guiScreen.text(4,patchLevelStatus());
+        snprintf(line,sizeof(line),"%u%%",progress);if(patchLevelBusy()) guiScreen.text(5,line);
+        guiScreen.text(7,patchLevelBusy()?"Back:cancel / PANIC":"Click: patch level",true);
     } else if (guiPage == GUI_FX_MENU) {
         guiScreen.text(2, "EFFECTS");
         for (int s=0; s<2; ++s) { snprintf(line, sizeof(line), "Slot %d: %s", s+1, guiFxName(Effects.type(s))); guiScreen.text(4+s, line, s == guiSelected); }
@@ -223,14 +302,20 @@ void guiDraw() {
 }
 
 void guiBegin() {
-    for (uint8_t pin : guiButtonPins) pinMode(pin, INPUT_PULLUP);
+    for (int8_t pin : guiButtonPins) if (pin >= 0) pinMode(pin, INPUT_PULLUP);
     pinMode(GUI_ENC_A, INPUT_PULLUP); pinMode(GUI_ENC_B, INPUT_PULLUP);
     guiEncoder.begin(guiEncoderPins());
     guiSelected = guiObservedFolder = Sampler.getFolderId();
     guiLastRecovery = millis();
     guiOnline = guiInitDisplay();
+#if GUI_OLED_SPI
+    ESP_LOGI("GUI", "Core%d SH1106 SPI bus=%s CLK=%d DIN=%d CS=%d DC=%d RST=%d; panel has no ACK",
+             xPortGetCoreID(), guiOnline ? "ready" : "failed", GUI_SPI_SCK,
+             GUI_SPI_MOSI, GUI_SPI_CS, GUI_SPI_DC, GUI_SPI_RESET);
+#else
     ESP_LOGI("GUI", "Core%d SH1106 %s, SDA=%d SCL=%d", xPortGetCoreID(),
              guiOnline ? "ready" : "absent; display disabled", GUI_SDA, GUI_SCL);
+#endif
 }
 
 void guiPoll() {
@@ -250,7 +335,8 @@ void guiPoll() {
     }
     const uint32_t nowMs = millis();
     for (unsigned i = 0; i < 5; ++i)
-        guiClick(i, guiButtons[i].poll(digitalRead(guiButtonPins[i]) == LOW, nowMs));
+        if (guiButtonPins[i] >= 0)
+            guiClick(i, guiButtons[i].poll(digitalRead(guiButtonPins[i]) == LOW, nowMs));
     // The engine/control task owns all mutable state. Input remains responsive;
     // SD refill always wins and OLED traffic is throttled during playback.
     if (!guiOnline) {
@@ -258,7 +344,11 @@ void guiPoll() {
         // voice's refill deadline. Rate-limit retries for unplugged hardware.
         if (Sampler.getActiveVoices() == 0 && uint32_t(nowMs - guiLastRecovery) >= 5000) {
             guiLastRecovery = nowMs;
+#if GUI_OLED_SPI
+            SPI.end();
+#else
             Wire.end();
+#endif
             guiOnline = guiInitDisplay();
             if (guiOnline) ++guiRecoveries;
         }
@@ -291,9 +381,15 @@ void guiPoll() {
 }
 
 void guiPrintStats() {
+#if GUI_OLED_SPI
+    ESP_LOGI("GUI", "spi_ready=%d max_chunk_us=%lu errors=%lu recoveries=%lu; panel ACK unavailable",
+             guiOnline, (unsigned long)guiMaxTransferUs, (unsigned long)guiErrors,
+             (unsigned long)guiRecoveries);
+#else
     ESP_LOGI("GUI", "online=%d max_chunk_us=%lu errors=%lu wire_error=%u recoveries=%lu",
              guiOnline, (unsigned long)guiMaxTransferUs, (unsigned long)guiErrors,
              unsigned(guiLastWireError), (unsigned long)guiRecoveries);
+#endif
     ESP_LOGI("GUI", "enc_steps=%lu btn_events=%lu page=%u selected=%d",
              (unsigned long)guiEncoderSteps, (unsigned long)guiButtonEvents, unsigned(guiPage), guiSelected + 1);
 }

@@ -11,12 +11,63 @@
 
 //#define MIDI_VIA_SERIAL                   // use this option to enable Hairless MIDI on Serial port @115200 baud (USB connector), THIS WILL BLOCK SERIAL DEBUGGING
 //#define MIDI_VIA_SERIAL2                  // use this option if you want to operate by standard MIDI @31250baud, UART2 (Serial2), 
-#define MIDI_USB_DEVICE                     // use this option if you want to operate via USB with the sampler seen as a MIDI device (consumes RAM)
+// S3 and P4 default to a directly attached MIDI controller.
+// Set SAMPLER_USB_HOST=0 for the previous computer-connected MIDI device.
+#ifndef SAMPLER_USB_HOST
+  #if defined(CONFIG_IDF_TARGET_ESP32S3) || defined(CONFIG_IDF_TARGET_ESP32P4)
+    #define SAMPLER_USB_HOST 1
+  #else
+    #define SAMPLER_USB_HOST 0
+  #endif
+#endif
+
+// P4 SDK controller indices: 0 = dedicated HS PHY, 1 = FS OTG (normally GPIO26/27).
+// Choose the controller wired to your board's host connector; no VBUS switch is guessed.
+enum eSamplerUsbHostPort {
+  SAMPLER_USB_HOST_HIGH_SPEED,
+  SAMPLER_USB_HOST_FULL_SPEED,
+  SAMPLER_USB_HOST_PORTS_COUNT
+};
+#ifndef SAMPLER_P4_USB_HOST_PORT
+  #define SAMPLER_P4_USB_HOST_PORT SAMPLER_USB_HOST_HIGH_SPEED
+#endif
+#if !SAMPLER_USB_HOST
+  #define MIDI_USB_DEVICE
+#endif
+
+#if SAMPLER_USB_HOST
+  #if !defined(CONFIG_IDF_TARGET_ESP32S3) && !defined(CONFIG_IDF_TARGET_ESP32P4)
+    #error "USB MIDI host requires ESP32-S3 or ESP32-P4"
+  #endif
+  #if ESP_ARDUINO_VERSION_MAJOR < 3
+    #error "USB host requires Arduino ESP32 Core 3; verified with 3.3.12"
+  #endif
+  #if ARDUINO_RUNNING_CORE != 1 || ARDUINO_EVENT_RUNNING_CORE != 1
+    #error "USB host requires Arduino and Events on Core 1"
+  #endif
+  #if defined(CONFIG_IDF_TARGET_ESP32S3)
+    #if ARDUINO_USB_MODE != 0 || ARDUINO_USB_CDC_ON_BOOT || ARDUINO_USB_MSC_ON_BOOT || ARDUINO_USB_DFU_ON_BOOT
+      #error "S3 USB host requires USB-OTG mode with CDC/MSC/DFU On Boot disabled"
+    #endif
+  #else
+    static_assert(SAMPLER_P4_USB_HOST_PORT >= SAMPLER_USB_HOST_HIGH_SPEED &&
+                  SAMPLER_P4_USB_HOST_PORT < SAMPLER_USB_HOST_PORTS_COUNT,
+                  "Select a valid P4 USB host controller");
+    #if ARDUINO_USB_MSC_ON_BOOT || ARDUINO_USB_DFU_ON_BOOT || (ARDUINO_USB_MODE == 0 && ARDUINO_USB_CDC_ON_BOOT)
+      #error "P4 host: disable TinyUSB CDC/MSC/DFU On Boot; Hardware CDC/JTAG is allowed"
+    #endif
+  #endif
+  #ifdef MIDI_USB_DEVICE
+    #error "Native USB cannot run host and device modes together"
+  #endif
+#endif
 
 #define RECEIVE_MIDI_CHAN     0
+#if RECEIVE_MIDI_CHAN < 0 || RECEIVE_MIDI_CHAN > 16
+  #error "RECEIVE_MIDI_CHAN must be 0 (omni) or 1..16"
+#endif
 
-// Minimal RDX-style SH1106 128x64 I2C GUI, serviced on Core1.
-// P4 stays headless until a conflict-free display/control pinout is selected.
+// SH1106 128x64 GUI, serviced on Core1. Enable P4 GUI explicitly for its SPI OLED.
 #ifndef SAMPLER_GUI
   #if defined(CONFIG_IDF_TARGET_ESP32S3)
     #define SAMPLER_GUI 1
@@ -25,19 +76,50 @@
   #endif
 #endif
 #if SAMPLER_GUI
-  #if defined(MIDI_VIA_SERIAL2)
-    #error "Default GUI SCL (9) conflicts with MIDI UART TX; select separate pins first"
+  #ifndef GUI_OLED_SPI
+    #if defined(CONFIG_IDF_TARGET_ESP32P4)
+      #define GUI_OLED_SPI 1
+    #else
+      #define GUI_OLED_SPI 0
+    #endif
   #endif
-  #define GUI_SDA 8
-  #define GUI_SCL 9
-  #define GUI_OLED_ADDRESS 0x3C
-  #define GUI_ENC_A 15
-  #define GUI_ENC_B 16
-  #define GUI_ENC_BUTTON 14
-  #define GUI_PREV_BUTTON 41
-  #define GUI_NEXT_BUTTON 42
-  #define GUI_BACK_BUTTON 2
-  #define GUI_PANIC_BUTTON 1
+  #if defined(CONFIG_IDF_TARGET_ESP32P4)
+    #if !GUI_OLED_SPI
+      #error "The P4 GUI profile requires the seven-pin SPI SH1106"
+    #endif
+    #define GUI_SPI_SCK 18
+    #define GUI_SPI_MOSI 19
+    #define GUI_SPI_CS 4
+    #define GUI_SPI_DC 5
+    #define GUI_SPI_RESET 3
+    #define GUI_SPI_HZ 4000000
+    #define GUI_ENC_A 23
+    #define GUI_ENC_B 22
+    #define GUI_ENC_BUTTON 6
+    #define GUI_PREV_BUTTON 9
+    #define GUI_NEXT_BUTTON 10
+    #define GUI_BACK_BUTTON 11
+    #define GUI_PANIC_BUTTON -1 // hold Back for Panic; no fifth button on this board
+    #define GUI_BACK_HOLD_PANIC 1
+  #else
+    #if GUI_OLED_SPI
+      #error "Select a SPI OLED pin profile before enabling it on this target"
+    #endif
+    #if defined(MIDI_VIA_SERIAL2)
+      #error "Default GUI SCL (9) conflicts with MIDI UART TX; select separate pins first"
+    #endif
+    #define GUI_SDA 8
+    #define GUI_SCL 9
+    #define GUI_OLED_ADDRESS 0x3C
+    #define GUI_PREV_BUTTON 41
+    #define GUI_NEXT_BUTTON 42
+    #define GUI_BACK_BUTTON 2
+    #define GUI_PANIC_BUTTON 1
+    #define GUI_ENC_A 15
+    #define GUI_ENC_B 16
+    #define GUI_ENC_BUTTON 14
+    #define GUI_BACK_HOLD_PANIC 0
+  #endif
   #define GUI_ENCODER_DIRECTION 1 // change to -1 to reverse rotation
 #endif
 
@@ -61,6 +143,9 @@
 #endif
 #define SACRIFY_VOICES        1           // voices used for smooth transisions to avoid clicks
 #define MAX_SAME_NOTES        2           // number of voices allowed playing the same note
+#ifndef SFZ_MAX_SAME_NOTES
+#define SFZ_MAX_SAME_NOTES    MAX_SAME_NOTES // strict SFZ slot budget per key, including every tail/layer
+#endif
 #define MAX_PLAYBACK_SPEED   8.0f        // maximum source frames per output frame
 #define DEBUG_STREAM_STATS                // Core1 refill latency, underruns and voice-steal counters
 #define DEBUG_AUDIO_DIAGNOSTICS 1         // counters/events only; printed during silence
@@ -129,7 +214,7 @@
 
 
 #elif defined(CONFIG_IDF_TARGET_ESP32P4)
-  #define BUTTON1_GPIO 35
+  #define BUTTON1_GPIO -1 // P4 BOOT/GPIO35 is reserved; not an instrument control
   #define MIDIRX_PIN      15      // if USE_MIDI_STANDARD is selected as MIDI_IN, this pin receives MIDI messages
   #define MIDITX_PIN      14
 

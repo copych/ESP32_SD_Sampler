@@ -8,6 +8,7 @@ void Adsr::init(float sample_rate, int blockSize) {
     attackTime_   = -1.f;
     decayTime_    = -1.f;
     releaseTime_  = -1.f;
+    releaseDuration_ = -1.0f;
     fastReleaseTime_  = -1.f;
     semiFastReleaseTime_  = -1.f;
     sus_level_    = 1.0f;
@@ -45,6 +46,8 @@ void Adsr::retrigger(eEnd_t hardness) {
 
 
 void Adsr::end(eEnd_t hardness) {
+  if (hardness == END_REGULAR && releaseDuration_ >= 0.0f && mode_ == ADSR_SEG_RELEASE)
+    return; // duplicate Note Off / pedal-up must not restart a timed release
   gate_ = false;
   target_ = -0.1f;
   switch (hardness) {
@@ -71,6 +74,12 @@ void Adsr::end(eEnd_t hardness) {
     }
     case END_REGULAR:
     default:{
+      if (releaseDuration_ >= 0.0f) {
+        if (x_ <= 0.0f) { mode_ = ADSR_SEG_IDLE; x_ = 0.0f; break; }
+        // Relative -80 dB asymptote: existing recurrence crosses zero after
+        // the requested duration, without new math/branches in process().
+        target_ = -x_ * 0.0001f;
+      }
       mode_ = ADSR_SEG_RELEASE;
       D0_ = releaseD0_;
     }
@@ -140,7 +149,16 @@ void Adsr::setDecayTime(float timeInS) {
 }
 
 void Adsr::setReleaseTime(float timeInS) {
+  releaseDuration_ = -1.0f;
   setTimeConstant(timeInS, releaseTime_, releaseD0_);
+}
+
+void Adsr::setReleaseDuration(float timeInS) {
+  releaseDuration_ = timeInS;
+  releaseTime_ = -1.0f; // restore legacy coefficients when an INI voice is reused
+  // ln(10001), evaluated ahead of time; expm1f avoids cancellation for long tails.
+  releaseD0_ = timeInS > 0.0f ?
+    -expm1f(-9.21044037f / (timeInS * sample_rate_)) : 1.0f;
 }
 
 void Adsr::setFastReleaseTime(float timeInS) {
